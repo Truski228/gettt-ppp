@@ -26,18 +26,19 @@ dp.message.filter(F.from_user.id == ALLOWED_USER_ID)
 id_mode_users = set()
 
 async def send_smart_reply(chat_id: int, raw_reply: str) -> str:
-    """Отправляет текст, стикеры/гифки и арты в любой момент (даже когда Гето пишет сам)"""
-    media_match = re.search(r"\[MEDIA:(\w+)\]", raw_reply)
-    draw_match = re.search(r"\[DRAW:\s*(.+?)\]", raw_reply)
+    """Отправляет чистый текст, стикеры и фото в ТГ, но сохраняет тег в память ИИ, чтобы он не забывал формат"""
+    media_match = re.search(r"\[\s*MEDIA\s*:\s*(\w+)\s*\]", raw_reply, flags=re.IGNORECASE)
+    draw_match = re.search(r"\[\s*DRAW\s*:\s*(.+?)\s*\]", raw_reply, flags=re.IGNORECASE | re.DOTALL)
 
-    clean_text = re.sub(r"\[(MEDIA|DRAW):.*?\]", "", raw_reply).strip()
-    clean_text = re.sub(r"^\[.*?\]\s*", "", clean_text).strip()
+    # Убираем технические и случайные ролевые скобки для отправки в чат пользователю
+    clean_text = re.sub(r"\[\s*(?:MEDIA|DRAW)\s*:.*?\]", "", raw_reply, flags=re.IGNORECASE | re.DOTALL).strip()
+    clean_text = re.sub(r"\[\s*(?:Отправляю|Фото|Селфи).*?\]", "", clean_text, flags=re.IGNORECASE).strip()
 
     if clean_text:
         await bot.send_message(chat_id, clean_text)
 
     if media_match:
-        emotion = media_match.group(1)
+        emotion = media_match.group(1).lower()
         items = MEDIA_LIBRARY.get(emotion, [])
         if items:
             file_id = random.choice(items)
@@ -49,8 +50,12 @@ async def send_smart_reply(chat_id: int, raw_reply: str) -> str:
             except Exception as e:
                 print(f"Ошибка отправки медиа: {e}")
 
+    memory_text = clean_text
+
     if draw_match:
-        prompt_tags = draw_match.group(1)
+        prompt_tags = draw_match.group(1).strip()
+        # Сохраняем правильный тег в память ИИ, чтобы он стабильно кидал фото хоть 10 раз подряд
+        memory_text = f"{clean_text} [DRAW: {prompt_tags}]".strip()
         await bot.send_chat_action(chat_id, "upload_photo")
         img_bytes = await generate_novelai_image(prompt_tags)
         if img_bytes:
@@ -59,7 +64,7 @@ async def send_smart_reply(chat_id: int, raw_reply: str) -> str:
         else:
             await bot.send_message(chat_id, "Хм, камера подвела (ошибка NovelAI, проверь токен или модель).")
 
-    return clean_text
+    return memory_text or "..."
 
 async def proactive_life_loop():
     """Фоновый цикл: проверяет каждые 5 минут, не пора ли Гето написать самому"""
@@ -77,9 +82,9 @@ async def proactive_life_loop():
                 await asyncio.sleep(random.randint(3, 7))
                 
                 raw_reply = await generate_proactive_thought(history, hours_silent, unanswered)
-                clean = await send_smart_reply(uid, raw_reply)
+                mem_reply = await send_smart_reply(uid, raw_reply)
                 
-                await add_message(uid, "assistant", clean)
+                await add_message(uid, "assistant", mem_reply)
                 await register_bot_proactive(uid)
         except Exception as e:
             print(f"Ошибка в цикле инициативы: {e}")
@@ -87,7 +92,7 @@ async def proactive_life_loop():
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
     await register_user_activity(message.from_user.id)
-    await message.answer("Ну здравствуй. Решила заглянуть на огонек? Рассказывай, как твой день.\n\n(Команды: /reset — очистить память, /id — узнать ID стикера/гифки)")
+    await message.answer("Привет. Рад, что ты написала. Рассказывай, как прошел твой день.\n\n(Команды: /reset — очистить память, /id — узнать ID стикера/гифки)")
 
 @dp.message(Command("reset"))
 async def cmd_reset(message: Message):
@@ -128,14 +133,14 @@ async def handle_stickers_and_gifs(message: Message):
             file = await bot.get_file(target_file_id)
             img_io = await bot.download_file(file.file_path)
             raw_reply = await generate_text_reply(history, image_bytes=img_io.read(), extra_text=f"Собеседница прислала стикер (эмодзи: {emoji}). Отреагируй!")
+            await add_message(uid, "user", f"[{now_str}] [Стикер {emoji}]")
         else:
             await add_message(uid, "user", f"[{now_str}] [Прислала стикер {emoji}]")
             history = await get_history(uid)
             raw_reply = await generate_text_reply(history)
 
-        await add_message(uid, "user", f"[{now_str}] [Стикер {emoji}]")
-        clean = await send_smart_reply(message.chat.id, raw_reply)
-        await add_message(uid, "assistant", clean)
+        mem_reply = await send_smart_reply(message.chat.id, raw_reply)
+        await add_message(uid, "assistant", mem_reply)
 
 @dp.message(F.voice)
 async def handle_voice(message: Message):
@@ -152,8 +157,8 @@ async def handle_voice(message: Message):
     history = await get_history(uid)
     raw_reply = await generate_text_reply(history)
     
-    clean = await send_smart_reply(message.chat.id, raw_reply)
-    await add_message(uid, "assistant", clean)
+    mem_reply = await send_smart_reply(message.chat.id, raw_reply)
+    await add_message(uid, "assistant", mem_reply)
 
 @dp.message(F.photo)
 async def handle_photo(message: Message):
@@ -171,8 +176,8 @@ async def handle_photo(message: Message):
     raw_reply = await generate_text_reply(history, image_bytes=img_io.read(), extra_text=caption)
     
     await add_message(uid, "user", f"[{now_str}] [Прислала фото]: {caption}")
-    clean = await send_smart_reply(message.chat.id, raw_reply)
-    await add_message(uid, "assistant", clean)
+    mem_reply = await send_smart_reply(message.chat.id, raw_reply)
+    await add_message(uid, "assistant", mem_reply)
 
 @dp.message(F.text)
 async def handle_text(message: Message):
@@ -185,8 +190,8 @@ async def handle_text(message: Message):
     history = await get_history(uid)
     raw_reply = await generate_text_reply(history)
     
-    clean = await send_smart_reply(message.chat.id, raw_reply)
-    await add_message(uid, "assistant", clean)
+    mem_reply = await send_smart_reply(message.chat.id, raw_reply)
+    await add_message(uid, "assistant", mem_reply)
 
 async def main():
     await init_db()
