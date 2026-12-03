@@ -6,7 +6,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.types import Message, BufferedInputFile
 
-from config import BOT_TOKEN, MEDIA_LIBRARY, get_time_string
+from config import BOT_TOKEN, ALLOWED_USER_ID, MEDIA_LIBRARY, get_time_string
 from database import (
     init_db, add_message, get_history, clear_history,
     register_user_activity, register_bot_proactive, get_users_to_ping
@@ -19,6 +19,10 @@ from ai_services import (
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
+# ЖЕЛЕЗНЫЙ ФЕЙСКОНТРОЛЬ: бот реагирует ТОЛЬКО на твой Telegram ID!
+# Всех остальных он будет просто молча игнорировать.
+dp.message.filter(F.from_user.id == ALLOWED_USER_ID)
+
 id_mode_users = set()
 
 async def send_smart_reply(chat_id: int, raw_reply: str) -> str:
@@ -27,7 +31,6 @@ async def send_smart_reply(chat_id: int, raw_reply: str) -> str:
     draw_match = re.search(r"\[DRAW:\s*(.+?)\]", raw_reply)
 
     clean_text = re.sub(r"\[(MEDIA|DRAW):.*?\]", "", raw_reply).strip()
-    # На случай если нейронка случайно скопировала формат часов в начало своего ответа
     clean_text = re.sub(r"^\[.*?\]\s*", "", clean_text).strip()
 
     if clean_text:
@@ -65,11 +68,13 @@ async def proactive_life_loop():
         try:
             users = await get_users_to_ping()
             for uid, last_active, unanswered in users:
+                if uid != ALLOWED_USER_ID:
+                    continue
                 hours_silent = max(1.0, (time.time() - last_active) / 3600)
                 history = await get_history(uid)
                 
                 await bot.send_chat_action(uid, "typing")
-                await asyncio.sleep(random.randint(3, 7)) # Имитирует что реально печатает
+                await asyncio.sleep(random.randint(3, 7))
                 
                 raw_reply = await generate_proactive_thought(history, hours_silent, unanswered)
                 clean = await send_smart_reply(uid, raw_reply)
@@ -186,7 +191,7 @@ async def handle_text(message: Message):
 async def main():
     await init_db()
     asyncio.create_task(proactive_life_loop())
-    print("Сугуру Гето вышел на связь (с чувством времени и инициативой)...")
+    print(f"Сугуру Гето вышел на связь (только для ID: {ALLOWED_USER_ID})...")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
