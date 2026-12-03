@@ -1,60 +1,87 @@
 import asyncio
 import random
 import re
+import time
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.types import Message, BufferedInputFile
 
-from config import BOT_TOKEN, MEDIA_LIBRARY
-from database import init_db, add_message, get_history, clear_history
-from ai_services import generate_text_reply, transcribe_voice, generate_novelai_image
+from config import BOT_TOKEN, MEDIA_LIBRARY, get_time_string
+from database import (
+    init_db, add_message, get_history, clear_history,
+    register_user_activity, register_bot_proactive, get_users_to_ping
+)
+from ai_services import (
+    generate_text_reply, generate_proactive_thought,
+    transcribe_voice, generate_novelai_image
+)
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-# Режим "узнать ID стикера/гифки"
 id_mode_users = set()
 
-async def send_smart_reply(message: Message, raw_reply: str):
-    """Вырезает спец-теги из ответа Гето и отправляет стикеры/гифки или генерирует арт"""
+async def send_smart_reply(chat_id: int, raw_reply: str) -> str:
+    """Отправляет текст, стикеры/гифки и арты в любой момент (даже когда Гето пишет сам)"""
     media_match = re.search(r"\[MEDIA:(\w+)\]", raw_reply)
     draw_match = re.search(r"\[DRAW:\s*(.+?)\]", raw_reply)
 
     clean_text = re.sub(r"\[(MEDIA|DRAW):.*?\]", "", raw_reply).strip()
+    # На случай если нейронка случайно скопировала формат часов в начало своего ответа
+    clean_text = re.sub(r"^\[.*?\]\s*", "", clean_text).strip()
 
     if clean_text:
-        await message.answer(clean_text)
+        await bot.send_message(chat_id, clean_text)
 
-    # Отправка стикера или GIF
     if media_match:
         emotion = media_match.group(1)
         items = MEDIA_LIBRARY.get(emotion, [])
         if items:
             file_id = random.choice(items)
             try:
-                # В Telegram стикеры начинаются обычно с CAAC, а гифки с CgAC
                 if file_id.startswith("CAAC"):
-                    await message.answer_sticker(file_id)
+                    await bot.send_sticker(chat_id, file_id)
                 else:
-                    await message.answer_animation(file_id)
+                    await bot.send_animation(chat_id, file_id)
             except Exception as e:
                 print(f"Ошибка отправки медиа: {e}")
 
-    # Генерация картинки в NovelAI
     if draw_match:
         prompt_tags = draw_match.group(1)
-        await bot.send_chat_action(message.chat.id, "upload_photo")
+        await bot.send_chat_action(chat_id, "upload_photo")
         img_bytes = await generate_novelai_image(prompt_tags)
         if img_bytes:
             photo = BufferedInputFile(img_bytes, filename="geto_art.png")
-            await message.answer_photo(photo)
+            await bot.send_photo(chat_id, photo)
         else:
-            await message.answer("Хм, кисти подвели (ошибка NovelAI, проверь токен или Anlas).")
+            await bot.send_message(chat_id, "Хм, камера подвела (ошибка NovelAI, проверь токен или модель).")
 
     return clean_text
 
+async def proactive_life_loop():
+    """Фоновый цикл: проверяет каждые 5 минут, не пора ли Гето написать самому"""
+    while True:
+        await asyncio.sleep(300)
+        try:
+            users = await get_users_to_ping()
+            for uid, last_active, unanswered in users:
+                hours_silent = max(1.0, (time.time() - last_active) / 3600)
+                history = await get_history(uid)
+                
+                await bot.send_chat_action(uid, "typing")
+                await asyncio.sleep(random.randint(3, 7)) # Имитирует что реально печатает
+                
+                raw_reply = await generate_proactive_thought(history, hours_silent, unanswered)
+                clean = await send_smart_reply(uid, raw_reply)
+                
+                await add_message(uid, "assistant", clean)
+                await register_bot_proactive(uid)
+        except Exception as e:
+            print(f"Ошибка в цикле инициативы: {e}")
+
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
+    await register_user_activity(message.from_user.id)
     await message.answer("Ну здравствуй. Решила заглянуть на огонек? Рассказывай, как твой день.\n\n(Команды: /reset — очистить память, /id — узнать ID стикера/гифки)")
 
 @dp.message(Command("reset"))
@@ -70,9 +97,8 @@ async def cmd_id(message: Message):
         await message.answer("Режим получения ID выключен. Снова общаемся нормально.")
     else:
         id_mode_users.add(uid)
-        await message.answer("Режим ID включен! Кидай мне любые стикеры или гифки, я выдам их коды для config.py. Чтобы выйти — снова жми /id.")
+        await message.answer("Режим ID включен! Кидай стикеры или гифки, я выдам их коды для config.py. Чтобы выйти — снова жми /id.")
 
-# Перехват стикеров и гифок в режиме /id
 @dp.message(F.sticker | F.animation)
 async def handle_stickers_and_gifs(message: Message):
     uid = message.from_user.id
@@ -84,12 +110,12 @@ async def handle_stickers_and_gifs(message: Message):
             await message.answer(f"GIF file_id:\n`{message.animation.file_id}`", parse_mode="Markdown")
         return
 
-    # Если это обычный диалог и юзер скинул стикер — распознаем его!
     if message.sticker:
+        await register_user_activity(uid)
         await bot.send_chat_action(message.chat.id, "typing")
         emoji = message.sticker.emoji or ""
+        now_str = get_time_string()
         
-        # Для обычных стикеров берем сам файл, для видео/анимированных — превьюшку (thumbnail)!
         target_file_id = message.sticker.file_id if not (message.sticker.is_animated or message.sticker.is_video) else (message.sticker.thumbnail.file_id if message.sticker.thumbnail else None)
         
         history = await get_history(uid)
@@ -98,65 +124,69 @@ async def handle_stickers_and_gifs(message: Message):
             img_io = await bot.download_file(file.file_path)
             raw_reply = await generate_text_reply(history, image_bytes=img_io.read(), extra_text=f"Собеседница прислала стикер (эмодзи: {emoji}). Отреагируй!")
         else:
-            await add_message(uid, "user", f"[Прислала стикер с эмодзи {emoji}]")
+            await add_message(uid, "user", f"[{now_str}] [Прислала стикер {emoji}]")
             history = await get_history(uid)
             raw_reply = await generate_text_reply(history)
 
-        await add_message(uid, "user", f"[Стикер {emoji}]")
-        clean = await send_smart_reply(message, raw_reply)
+        await add_message(uid, "user", f"[{now_str}] [Стикер {emoji}]")
+        clean = await send_smart_reply(message.chat.id, raw_reply)
         await add_message(uid, "assistant", clean)
 
-# Обработка ГОЛОСОВЫХ
 @dp.message(F.voice)
 async def handle_voice(message: Message):
     uid = message.from_user.id
+    await register_user_activity(uid)
     await bot.send_chat_action(message.chat.id, "typing")
     
     file = await bot.get_file(message.voice.file_id)
     voice_io = await bot.download_file(file.file_path)
     text = await transcribe_voice(voice_io.read())
+    now_str = get_time_string()
     
-    await add_message(uid, "user", f"[Голосовое сообщение]: {text}")
+    await add_message(uid, "user", f"[{now_str}] [Голосовое сообщение]: {text}")
     history = await get_history(uid)
     raw_reply = await generate_text_reply(history)
     
-    clean = await send_smart_reply(message, raw_reply)
+    clean = await send_smart_reply(message.chat.id, raw_reply)
     await add_message(uid, "assistant", clean)
 
-# Обработка ФОТО
 @dp.message(F.photo)
 async def handle_photo(message: Message):
     uid = message.from_user.id
+    await register_user_activity(uid)
     await bot.send_chat_action(message.chat.id, "typing")
     
-    photo = message.photo[-1] # Берем лучшее качество
+    photo = message.photo[-1]
     file = await bot.get_file(photo.file_id)
     img_io = await bot.download_file(file.file_path)
     caption = message.caption or "Посмотри на это фото."
+    now_str = get_time_string()
     
     history = await get_history(uid)
     raw_reply = await generate_text_reply(history, image_bytes=img_io.read(), extra_text=caption)
     
-    await add_message(uid, "user", f"[Прислала фото]: {caption}")
-    clean = await send_smart_reply(message, raw_reply)
+    await add_message(uid, "user", f"[{now_str}] [Прислала фото]: {caption}")
+    clean = await send_smart_reply(message.chat.id, raw_reply)
     await add_message(uid, "assistant", clean)
 
-# Обработка ТЕКСТА
 @dp.message(F.text)
 async def handle_text(message: Message):
     uid = message.from_user.id
+    await register_user_activity(uid)
     await bot.send_chat_action(message.chat.id, "typing")
     
-    await add_message(uid, "user", message.text)
+    now_str = get_time_string()
+    await add_message(uid, "user", f"[{now_str}] {message.text}")
     history = await get_history(uid)
     raw_reply = await generate_text_reply(history)
     
-    clean = await send_smart_reply(message, raw_reply)
+    clean = await send_smart_reply(message.chat.id, raw_reply)
     await add_message(uid, "assistant", clean)
 
 async def main():
     await init_db()
-    print("Сугуру Гето вышел на связь...")
+    asyncio.create_task(proactive_life_loop())
+    print("Сугуру Гето вышел на связь (с чувством времени и инициативой)...")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
